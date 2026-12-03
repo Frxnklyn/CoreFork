@@ -19,6 +19,7 @@ use exface\Core\Interfaces\DataSheets\DataSheetInterface;
 use exface\Core\Events\DataSheet\OnBeforeUpdateDataEvent;
 use exface\Core\Exceptions\Behaviors\BehaviorRuntimeError;
 use exface\Core\Factories\DataSheetFactory;
+use exface\Core\Factories\ExpressionFactory;
 use exface\Core\Interfaces\Model\ConditionGroupInterface;
 use exface\Core\Exceptions\DataSheets\DataSheetMissingRequiredValueError;
 use exface\Core\CommonLogic\DataSheets\Matcher\DataRowMatcher;
@@ -31,6 +32,8 @@ use exface\Core\CommonLogic\Debugger\LogBooks\BehaviorLogBook;
 use exface\Core\CommonLogic\Security\Authorization\DataAuthorizationPoint;
 use exface\Core\Events\Behavior\OnBehaviorAppliedEvent;
 use exface\Core\Interfaces\Model\MetaObjectInterface;
+use exface\Core\Interfaces\Model\MetaAttributeInterface;
+use exface\Core\Interfaces\DataSheets\DataColumnInterface;
 use Throwable;
 
 /**
@@ -57,6 +60,10 @@ use Throwable;
  * When reading potential duplicates this behavior will ignore data authorization policies. This
  * ensures, that even if users are only allowed to see subsets of data, duplicate checks still
  * work globally!
+ *
+ * Missing comparison values on forward relation paths are read using the supplied relation key.
+ * The values are used only for the check and are not written to the related object. Changes made
+ * directly to a related object do not trigger this behavior on the current object.
  * 
  * ## Effects on data and other behaviors
  * 
@@ -232,9 +239,10 @@ class PreventDuplicatesBehavior extends AbstractBehavior
         
         $logbook = new BehaviorLogBook($this->getAlias(), $this, $event);
         
-        // Ignore creates that do not contain all compare attributes
+        // Ignore creates that do not contain all compare attributes or their relation keys
         foreach ($this->getCompareAttributeAliases() as $attrAlias) {
-            if (! $eventSheet->getColumns()->getByAttribute($object->getAttribute($attrAlias))) {
+            $attr = $object->getAttribute($attrAlias);
+            if (! $eventSheet->getColumns()->getByAttribute($attr) && ! $this->getCompareRelationKeyColumn($eventSheet, $attr)) {
                 $logbook->addLine('Skip behavior as input data for compare attribute ' . $attrAlias . 'is missing.');
                 return;
             }
@@ -317,10 +325,11 @@ class PreventDuplicatesBehavior extends AbstractBehavior
             return;
         }
         
-        // Ignore partial updates, that do not change compared attributes
+        // A changed relation key can also change the value of a related compare attribute.
         $foundCompareCols = false;
         foreach ($this->getCompareAttributeAliases() as $attrAlias) {
-            if ($eventSheet->getColumns()->getByAttribute($object->getAttribute($attrAlias))) {
+            $attr = $object->getAttribute($attrAlias);
+            if ($eventSheet->getColumns()->getByAttribute($attr) || $this->getCompareRelationKeyColumn($eventSheet, $attr)) {
                 $foundCompareCols = true;
                 break;
             }
@@ -590,17 +599,132 @@ class PreventDuplicatesBehavior extends AbstractBehavior
     }
     
     /**
-     * 
+     * Finds the input column for the first key of a related compare attribute.
+     *
+     * Only non-empty paths consisting entirely of forward relations can be resolved this way.
+     * This also supports multi-step paths, provided the first relation key is in the input sheet.
+     * Direct attributes, reverse relations and missing key columns return null.
+     *
+     * @param DataSheetInterface $dataSheet
+     * @param MetaAttributeInterface $attribute
+     * @return DataColumnInterface|null
+     */
+    protected function getCompareRelationKeyColumn(DataSheetInterface $dataSheet, MetaAttributeInterface $attribute) : ?DataColumnInterface
+    {
+        $path = $attribute->getRelationPath();
+        if ($path->isEmpty()) {
+            return null;
+        }
+        foreach ($path->getRelations() as $relation) {
+            if (! $relation->isForwardRelation()) {
+                return null;
+            }
+        }
+        return $dataSheet->getColumns()->getByAttribute($path->getRelationFirst()->getLeftKeyAttribute()) ?: null;
+    }
+
+    /**
+     * Resolves missing related comparison values without changing the event data.
+     *
+     * For each missing attribute with an available forward relation key, the distinct keys are
+     * read together from the first related object. The remaining relation path is evaluated by
+     * that read. Results are mapped back to a copy of the input sheet, so related columns cannot
+     * cause writes to related objects. Reads bypass data authorization like the duplicate search.
+     *
+     * Empty keys produce null values. Missing input cells, unresolved non-empty keys and ambiguous
+     * results raise an error instead of silently checking with the wrong value. Attributes without
+     * an available key remain missing for the caller's existing handling.
+     *
+     * @param DataSheetInterface $eventSheet
+     * @param BehaviorLogBook $logbook
+     * @return DataSheetInterface The original sheet if nothing was loaded, otherwise a copy.
+     */
+    protected function enrichCompareRelations(DataSheetInterface $eventSheet, BehaviorLogBook $logbook) : DataSheetInterface
+    {
+        $sheet = $eventSheet;
+        foreach ($this->getCompareAttributeAliases() as $alias) {
+            $attribute = $this->getObject()->getAttribute($alias);
+            if ($sheet->getColumns()->getByAttribute($attribute)) {
+                continue;
+            }
+            if (! $keyColumn = $this->getCompareRelationKeyColumn($sheet, $attribute)) {
+                continue;
+            }
+            if ($sheet === $eventSheet) {
+                $sheet = $eventSheet->copy();
+                $keyColumn = $this->getCompareRelationKeyColumn($sheet, $attribute);
+            }
+
+            // Rebase after the first relation; any remaining forward path stays in the read expression.
+            $path = $attribute->getRelationPath()->getSubpath(0, 1);
+            $relation = $path->getRelationFirst();
+            $relatedSheet = DataSheetFactory::createFromObject($path->getEndObject());
+            $relatedKey = $relatedSheet->getColumns()->addFromAttribute($relation->getRightKeyAttribute());
+            $relatedValue = $relatedSheet->getColumns()->addFromExpression(
+                ExpressionFactory::createForObject($this->getObject(), $alias)->rebase($path->toString())->toString()
+            );
+            $keys = [];
+            foreach ($sheet->getRows() as $rowNo => $row) {
+                if (! array_key_exists($keyColumn->getName(), $row)) {
+                    throw new BehaviorRuntimeError($this, 'Cannot check for duplicates: missing relation key for attribute `' . $alias . '` in row ' . $rowNo . '!', null, null, $logbook);
+                }
+                $key = $row[$keyColumn->getName()];
+                if ($key !== null && $key !== '') {
+                    $keys['k:' . (string) $key] = $key;
+                }
+            }
+            if ($keys !== []) {
+                $relatedSheet->getFilters()->addConditionFromValueArray($relation->getRightKeyAttribute()->getAliasWithRelationPath(), array_values($keys));
+                $this->readBypassingDataAuthorization($relatedSheet);
+            }
+
+            // Prefer exact keys; allow a case-insensitive match only when it is unambiguous.
+            $valuesByKey = [];
+            $caseInsensitiveKeys = [];
+            foreach ($relatedSheet->getRows() as $rowNo => $row) {
+                $key = 'k:' . (string) $relatedKey->getValue($rowNo);
+                if (array_key_exists($key, $valuesByKey)) {
+                    throw new BehaviorRuntimeError($this, 'Cannot check for duplicates: relation key for attribute `' . $alias . '` is not unique!', null, null, $logbook);
+                }
+                $valuesByKey[$key] = $relatedValue->getValue($rowNo);
+                $foldedKey = strtolower($key);
+                $caseInsensitiveKeys[$foldedKey] = array_key_exists($foldedKey, $caseInsensitiveKeys) ? null : $key;
+            }
+            $values = [];
+            foreach ($sheet->getRows() as $rowNo => $row) {
+                $key = $row[$keyColumn->getName()];
+                if ($key === null || $key === '') {
+                    $values[$rowNo] = null;
+                    continue;
+                }
+                $lookupKey = 'k:' . (string) $key;
+                if (! array_key_exists($lookupKey, $valuesByKey)) {
+                    $lookupKey = $caseInsensitiveKeys[strtolower($lookupKey)] ?? null;
+                }
+                if ($lookupKey === null) {
+                    throw new BehaviorRuntimeError($this, 'Cannot check for duplicates: relation for attribute `' . $alias . '` could not be resolved in row ' . $rowNo . '!', null, null, $logbook);
+                }
+                $values[$rowNo] = $valuesByKey[$lookupKey];
+            }
+            $sheet->getColumns()->addFromAttribute($attribute)->setValues($values);
+            $logbook->addLine('Read related values for compare attribute `' . $alias . '`');
+        }
+        return $sheet;
+    }
+
+    /**
+     *
      * @param DataSheetInterface $eventSheet
      * @return DataMatcherInterface
      */
     protected function getDuplicatesMatcher(DataSheetInterface $eventSheet, string $mode, BehaviorLogBook $logbook, bool $treatUidMatchesAsDuplicates = true) : DataMatcherInterface
     {   
         // TODO this method was completely moved to the DuplicatesMatcher. Need to use it here.
-        $eventDataCols = $eventSheet->getColumns();
         $logbook->addSection('Searching for potential duplicates');
         
         $logbook->addDataSheet('Event data', $eventSheet);
+        $eventSheet = $this->enrichCompareRelations($eventSheet, $logbook);
+        $eventDataCols = $eventSheet->getColumns();
         
         $compareCols = [];
         $missingCols = [];
@@ -626,6 +750,7 @@ class PreventDuplicatesBehavior extends AbstractBehavior
             ## TODO #DataCollector to be used here
             $eventRows = $eventSheet->getRows();
             $missingAttrSheet = DataSheetFactory::createFromObject($this->getObject());
+            $missingAttrSheet->getColumns()->addFromUidAttribute();
             $missingAttrSheet->getFilters()->addConditionFromColumnValues($eventSheet->getUidColumn());
             foreach ($missingAttrs as $attr) {
                 $logbook->addLine($attr->getAliasWithRelationPath(), 1);
@@ -636,8 +761,13 @@ class PreventDuplicatesBehavior extends AbstractBehavior
             
             $uidColName = $eventSheet->getUidColumnName();
             foreach ($eventRows as $rowNo => $row) {
+                $uid = $row[$uidColName] ?? null;
+                $missingRowNo = $uid === null || $uid === '' ? false : $missingAttrSheet->getUidColumn()->findRowByValue($uid);
+                if ($missingRowNo === false) {
+                    throw new BehaviorRuntimeError($this, 'Cannot check for duplicates: missing data for row ' . $rowNo . '!', null, null, $logbook);
+                }
                 foreach ($missingCols as $missingCol) {
-                    $eventRows[$rowNo][$missingCol->getName()] = $missingCol->getValueByUid($row[$uidColName]);
+                    $eventRows[$rowNo][$missingCol->getName()] = $missingCol->getValue($missingRowNo);
                 }
             }
             
@@ -691,9 +821,11 @@ class PreventDuplicatesBehavior extends AbstractBehavior
         switch ($mainSheet->countRows()) {
             case 0:
                 $logbook->addLine('Data to compare is empty - no need to search for duplicates');
+                $matcher->addMatcher(new DataRowMatcher($mainSheet, $mainSheet, $compareCols, self::LOCATED_IN_EVENT_DATA));
                 return $matcher;
             case 1:
                 $logbook->addLine('1 row requires duplicates check - will search for duplicates in data source only');
+                $matcher->addMatcher(new DataRowMatcher($mainSheet, $mainSheet, $compareCols, self::LOCATED_IN_EVENT_DATA));
                 break;
             default:
                 $logbook->addLine($mainSheet->countRows() . ' rows require duplicates check - will search for duplicates among these rows and in data source');
@@ -709,7 +841,7 @@ class PreventDuplicatesBehavior extends AbstractBehavior
         $checkSheet->getColumns()->addFromSystemAttributes();
         // Only include the compare-columns to speed up reading
         foreach ($compareCols as $col) {
-            $checkSheet->getColumns()->addFromExpression($col->getExpressionObj());
+            $checkSheet->getColumns()->addFromExpression($col->getExpressionObj()->toString());
         }
         
         // Add custom filters if defined
