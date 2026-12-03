@@ -243,6 +243,20 @@ class PreventDuplicatesBehavior extends AbstractBehavior
         foreach ($this->getCompareAttributeAliases() as $attrAlias) {
             $attr = $object->getAttribute($attrAlias);
             if (! $eventSheet->getColumns()->getByAttribute($attr) && ! $this->getCompareRelationKeyColumn($eventSheet, $attr)) {
+                $relationPath = $attr->getRelationPath();
+                $isForwardRelationPath = ! $relationPath->isEmpty();
+                foreach ($relationPath->getRelations() as $relation) {
+                    if (! $relation->isForwardRelation()) {
+                        $isForwardRelationPath = false;
+                        break;
+                    }
+                }
+                // A missing key on a forward relation prevents the check; fail explicitly instead of allowing an unchecked create.
+                if ($isForwardRelationPath) {
+                    $relationKeyAlias = $relationPath->getRelationFirst()->getLeftKeyAttribute()->getAliasWithRelationPath();
+                    $logbook->addLine('Cannot check related compare attribute ' . $attrAlias . ': relation key ' . $relationKeyAlias . ' is missing.');
+                    throw new BehaviorRuntimeError($this, 'Cannot check for duplicates: missing relation key `' . $relationKeyAlias . '` for compare attribute `' . $attrAlias . '`.', null, null, $logbook);
+                }
                 $logbook->addLine('Skip behavior as input data for compare attribute ' . $attrAlias . 'is missing.');
                 return;
             }
