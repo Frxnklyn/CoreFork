@@ -27,6 +27,10 @@ class ComponentRegistry implements ComponentRegistryInterface
 
     private WorkbenchInterface $workbench;
     private array $config;
+    /**
+     * @var array<string,string> Owning app alias for every component key
+     */
+    private array $owners = [];
     
     /**
      * @param WorkbenchInterface $workbench
@@ -65,6 +69,28 @@ class ComponentRegistry implements ComponentRegistryInterface
             }
         }
         $this->config = JsonDataType::decodeJson(JsonDataType::encodeJson($models), true);
+
+        // Without an installed registry, all components come from the Core fallback file.
+        $this->owners = [];
+        $sources = $installed ? ($json->{self::CONFIG_SOURCES} ?? null) : null;
+        if ($sources instanceof \stdClass) {
+            foreach ($sources as $appAlias => $keys) {
+                foreach (is_array($keys) ? $keys : [] as $key) {
+                    $this->owners[$key] = $appAlias;
+                }
+            }
+        } elseif (! $installed) {
+            $this->owners = array_fill_keys(array_keys($this->config), 'exface.Core');
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     * @see ComponentRegistryInterface::getComponentAppAlias()
+     */
+    public function getComponentAppAlias(string $componentKey) : ?string
+    {
+        return $this->owners[mb_strtolower($componentKey)] ?? null;
     }
 
     /**

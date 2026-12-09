@@ -133,6 +133,13 @@ Errors intended to be seen by end users must be translatable:
 - either having a dedicated error message code (alias)
 - or having a translated exception message and marked with `useExceptionMessageAsTitle(true)`
 
+For dynamic message values, an exception can override `getMessageTemplateRenderer()` and
+provide a `BracketHashStringTemplateRenderer` with appropriate placeholder resolvers.
+The message renders its translated title, hint and description using that renderer. When
+an exception wraps another ExFace exception, the previous exception's message and renderer
+are retained. Without a renderer, message texts are returned unchanged, including any
+placeholders.
+
 ## Events 
 
 TODO

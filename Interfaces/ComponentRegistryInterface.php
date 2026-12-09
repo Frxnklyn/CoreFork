@@ -30,6 +30,16 @@ interface ComponentRegistryInterface extends WorkbenchDependantInterface
     public function getComponentNames() : array;
 
     /**
+     * Returns the alias (with namespace) of the app, that registered the given component type.
+     *
+     * Returns NULL for unknown component types.
+     *
+     * @param string $componentKey
+     * @return string|null
+     */
+    public function getComponentAppAlias(string $componentKey) : ?string;
+
+    /**
      * @param string $componentKey
      * @param string $property
      * @return string|int|float|bool|array|null

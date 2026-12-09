@@ -82,6 +82,20 @@ class ComponentRegistryInstallerTest extends TestCase
         self::assertSame($fragment['agent'], $installed['COMPONENTS']['agent']);
         self::assertSame(['core_type'], $installed['SOURCES']['exface.Core']);
         self::assertSame(['agent'], $installed['SOURCES']['test.Example']);
+        self::assertSame('test.Example', $registry->getComponentAppAlias('agent'));
+        self::assertSame('exface.Core', $registry->getComponentAppAlias('core_type'));
+        self::assertNull($registry->getComponentAppAlias('unknown'));
+    }
+
+    /**
+     * Without an installed registry, every fallback component belongs to Core.
+     *
+     * @return void
+     */
+    public function testCoreFallbackComponentsBelongToCore() : void
+    {
+        $registry = new ComponentRegistry($this->workbench);
+        self::assertSame('exface.Core', $registry->getComponentAppAlias('core_type'));
     }
 
     /**

@@ -20,8 +20,9 @@ Placeholders insert values into the message. In the example above, `[#value#]` w
 replaced by the value supplied by the trigger. Placeholders can also be used in the hint
 and description.
 
-Use the same placeholder names in all translations. The trigger must supply a string value
+Use the same placeholder names in all translations. The trigger should supply a string value
 for every placeholder used in the message. Placeholder values are not filled automatically.
+Individual parameter values are not checked before rendering.
 
 ## 3. Configure the trigger
 
@@ -45,9 +46,9 @@ Replace `example` with the actual value to display. The parameter name `value` m
 the placeholder name `[#value#]`. For SQL `NULL`, provide a deliberate string value, for
 example with `COALESCE(value, '')`.
 
-The `message_code` is required. `parameters` may be omitted when no placeholders are used;
-otherwise it must be a JSON object containing string values. The same `exface` object can
-also be returned as the entire primary exception message; `DETAIL` is checked first.
+The `message_code` and `parameters` are required. `parameters` must be a JSON object;
+use an empty object (`{}`) when no placeholders are used. The same
+`exface` object can also be returned as the entire primary exception message; `DETAIL` is checked first.
 Attach the function to the relevant table with `CREATE TRIGGER`.
 
 ## 4. Test the message

@@ -22,6 +22,119 @@ use PHPUnit\Framework\TestCase;
 class PostgreSqlTriggerMessageTest extends TestCase
 {
     /**
+     * Trigger parameters are available before the message model is resolved.
+     */
+    #[DataProvider('triggerDiagnosticFields')]
+    public function testRendererIsAvailableBeforeMessageModel(string $field) : void
+    {
+        $loadCount = 0;
+        [$workbench, $connector] = $this->environment(false, false, function (MessageInterface $message) use (&$loadCount) : void {
+            $loadCount++;
+        });
+        $error = $this->postgresError($connector, [
+            $field => '{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY","parameters":{"participant":"P","serviceCategory":"S"}}}'
+        ]);
+        $method = new \ReflectionMethod(PostgreSqlError::class, 'getMessageTemplateRenderer');
+        $renderer = $method->invoke($error, $workbench);
+
+        self::assertSame(0, $loadCount);
+        self::assertSame('P: S', $renderer->render('[#participant#]: [#serviceCategory#]'));
+        self::assertSame('P: S', $error->getMessageModel($workbench)->getTitle());
+        self::assertSame(1, $loadCount);
+    }
+
+    /**
+     * PostgreSQL diagnostic fields that can carry trigger data.
+     */
+    public static function triggerDiagnosticFields() : array
+    {
+        return [['MESSAGE_DETAIL'], ['MESSAGE_PRIMARY']];
+    }
+
+    /**
+     * Resolving the message first does not prevent later renderer creation.
+     */
+    public function testRendererIsAvailableAfterMessageModel() : void
+    {
+        [$workbench, $connector] = $this->environment();
+        $error = $this->postgresError($connector, [
+            'MESSAGE_DETAIL' => '{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY","parameters":{"participant":"P","serviceCategory":"S"}}}'
+        ]);
+
+        self::assertSame('P: S', $error->getMessageModel($workbench)->getTitle());
+        $method = new \ReflectionMethod(PostgreSqlError::class, 'getMessageTemplateRenderer');
+        self::assertSame('P', $method->invoke($error, $workbench)->render('[#participant#]'));
+    }
+
+    /**
+     * The renderer depends on parameters, not on the presence of a message code.
+     */
+    public function testRendererDoesNotRequireMessageCode() : void
+    {
+        [$workbench, $connector, $logger] = $this->environment(true);
+        $logger->expects(self::once())->method('warning');
+        $error = $this->postgresError($connector, [
+            'MESSAGE_DETAIL' => '{"exface":{"parameters":{"participant":"P"}}}'
+        ]);
+
+        $method = new \ReflectionMethod(PostgreSqlError::class, 'getMessageTemplateRenderer');
+        self::assertSame('P', $method->invoke($error, $workbench)->render('[#participant#]'));
+        self::assertSame('SQL query failed', $error->getMessageModel($workbench)->getTitle());
+        self::assertSame('P', $method->invoke($error, $workbench)->render('[#participant#]'));
+    }
+
+    /**
+     * Invalid parameters are reported even when the renderer is requested first.
+     */
+    public function testRendererReportsInvalidParameters() : void
+    {
+        [$workbench, $connector, $logger] = $this->environment(true);
+        $logger->expects(self::once())->method('warning');
+        $error = $this->postgresError($connector, [
+            'MESSAGE_DETAIL' => '{"exface":{"message_code":"PLAIN-TEST","parameters":[]}}'
+        ]);
+
+        $method = new \ReflectionMethod(PostgreSqlError::class, 'getMessageTemplateRenderer');
+        self::assertNull($method->invoke($error, $workbench));
+    }
+
+    /**
+     * Independent reads report malformed trigger data without caching the payload.
+     */
+    public function testInvalidTriggerDataIsReportedOnIndependentReads() : void
+    {
+        [$workbench, $connector, $logger] = $this->environment(true);
+        $warnings = 0;
+        $logger->expects(self::exactly(2))->method('warning')->willReturnCallback(function () use (&$warnings) : void {
+            $warnings++;
+        });
+        $error = $this->postgresError($connector, ['MESSAGE_DETAIL' => '{']);
+        self::assertSame(0, $warnings);
+
+        $method = new \ReflectionMethod(PostgreSqlError::class, 'getMessageTemplateRenderer');
+        self::assertNull($method->invoke($error, $workbench));
+        self::assertFalse($error->hasTriggerMessage());
+        self::assertSame('SQL query failed', $error->getMessageModel($workbench)->getTitle());
+        self::assertSame(2, $warnings);
+    }
+
+    /**
+     * Failed trigger rendering must not apply its renderer to the fallback message.
+     */
+    public function testFallbackDoesNotUseTriggerRenderer() : void
+    {
+        [$workbench, $connector, $logger] = $this->environment(true, true, null, 'SQL query failed [#participant#]');
+        $logger->expects(self::once())->method('logException');
+        $error = $this->postgresError($connector, [
+            'MESSAGE_DETAIL' => '{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY","parameters":{"participant":"P"}}}'
+        ]);
+
+        self::assertSame('SQL query failed [#participant#]', $error->getMessageModel($workbench)->getTitle());
+        $method = new \ReflectionMethod(PostgreSqlError::class, 'getMessageTemplateRenderer');
+        self::assertSame('P', $method->invoke($error, $workbench)->render('[#participant#]'));
+    }
+
+    /**
      * The message and code survive the normal constraint-error wrapper.
      */
     public function testConstraintMessageAndParameters() : void
@@ -118,11 +231,44 @@ class PostgreSqlTriggerMessageTest extends TestCase
     {
         return [
             ['{'],
-            ['{"exface":{"message_code":"BAD_CODE"}}'],
-            ['{"exface":{"message_code":"UNKNOWN"}}'],
+            ['{"exface":null}'],
+            ['{"exface":"invalid"}'],
+            ['{"exface":{"message_code":"BAD_CODE","parameters":{}}}'],
+            ['{"exface":{"message_code":"UNKNOWN","parameters":{}}}'],
+            ['{"exface":{"parameters":{}}}'],
+            ['{"exface":{"message_code":123,"parameters":{}}}'],
+            ['{"exface":{"message_code":"PLAIN-TEST"}}'],
+            ['{"exface":{"message_code":"PLAIN-TEST","parameters":null}}'],
             ['{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY","parameters":[]}}'],
-            ['{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY","parameters":{"participant":123}}}'],
         ];
+    }
+
+    /**
+     * The message loader and renderer receive the supplied code and parameters without extra format checks.
+     */
+    public function testCodeAndParametersAreNotPrevalidated() : void
+    {
+        [$workbench, $connector] = $this->environment();
+        $error = $this->postgresError($connector, [
+            'MESSAGE_DETAIL' => '{"exface":{"message_code":"PLAIN_TEST","parameters":{"unused":123}}}'
+        ]);
+
+        self::assertTrue($error->hasTriggerMessage());
+        self::assertSame('Plain message', $error->getMessageModel($workbench)->getTitle());
+    }
+
+    /**
+     * Messages without placeholders accept an empty parameters object.
+     */
+    public function testEmptyParametersObject() : void
+    {
+        [$workbench, $connector] = $this->environment();
+        $error = $this->postgresError($connector, [
+            'MESSAGE_DETAIL' => '{"exface":{"message_code":"PLAIN-TEST","parameters":{}}}'
+        ]);
+
+        self::assertTrue($error->hasTriggerMessage());
+        self::assertSame('Plain message', $error->getMessageModel($workbench)->getTitle());
     }
 
     /**
@@ -175,7 +321,7 @@ class PostgreSqlTriggerMessageTest extends TestCase
         [$workbench, $connector, $logger] = $this->environment(true, true);
         $logger->expects(self::once())->method('logException');
         $error = $this->postgresError($connector, [
-            'MESSAGE_DETAIL' => '{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY"}}'
+            'MESSAGE_DETAIL' => '{"exface":{"message_code":"DUPLICATE-SERVICE-CATEGORY","parameters":{}}}'
         ]);
         self::assertFalse($error->hasTriggerMessage());
         self::assertSame('SQL query failed', $error->getMessageModel($workbench)->getTitle());
@@ -295,10 +441,10 @@ class PostgreSqlTriggerMessageTest extends TestCase
     /**
      * Construct a workbench with deterministic message-model data.
      */
-    private function environment(bool $expectLogging = false, bool $failLoading = false, ?callable $onLoad = null) : array
+    private function environment(bool $expectLogging = false, bool $failLoading = false, ?callable $onLoad = null, string $fallbackTitle = 'SQL query failed') : array
     {
         $loader = $this->createStub(ModelLoaderInterface::class);
-        $loader->method('loadMessageData')->willReturnCallback(function (MessageInterface $message) use ($failLoading, $onLoad) : MessageInterface {
+        $loader->method('loadMessageData')->willReturnCallback(function (MessageInterface $message) use ($failLoading, $onLoad, $fallbackTitle) : MessageInterface {
             if ($onLoad !== null) {
                 $onLoad($message);
             }
@@ -310,7 +456,9 @@ class PostgreSqlTriggerMessageTest extends TestCase
                     ->setHint('Hint [#participant#]')
                     ->setDescription('Details [#serviceCategory#]');
             } elseif ($message->getCode() === '6T2T2UI') {
-                $message->setTitle('SQL query failed');
+                $message->setTitle($fallbackTitle);
+            } elseif ($message->getCode() === 'PLAIN-TEST' || $message->getCode() === 'PLAIN_TEST') {
+                $message->setTitle('Plain message');
             } elseif ($message->getCode() === 'HINT-ONLY-TEST') {
                 $message->setTitle('Valid title')->setHint('[#missing#]');
             } elseif ($message->getCode() === 'DESCRIPTION-ONLY-TEST') {
